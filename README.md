@@ -20,7 +20,7 @@ Repeatable, reversible "factory stamp" to turn a standard single-user [Omarchy](
 ## Quick Start (Fresh Omarchy Machine)
 
 ```bash
-git clone https://github.com/<your-username>/omarchy-multiuser.git
+git clone https://github.com/dcoffline/omarchy-multiuser.git
 cd omarchy-multiuser
 
 # 1. Stamp the system, SDDM Wayland theme, local.lock, /etc/skel, and your admin user
