@@ -1,0 +1,49 @@
+#!/bin/bash
+# Lock the current Omarchy session and switch seat0 to SDDM's greeter.
+# Pass --available to exit 0 iff DisplayManager reports CanSwitch=true.
+set -euo pipefail
+
+seat_path="${XDG_SEAT_PATH:-/org/freedesktop/DisplayManager/Seat0}"
+
+can_switch() {
+  local val
+  val=$(busctl --system get-property \
+    org.freedesktop.DisplayManager \
+    "$seat_path" \
+    org.freedesktop.DisplayManager.Seat \
+    CanSwitch 2>/dev/null || true)
+  [[ "$val" == "b true" ]]
+}
+
+if [[ "${1:-}" == "--available" ]]; then
+  can_switch
+  exit $?
+fi
+
+if ! can_switch; then
+  omarchy-notification-send -u normal "Switch User" "Display manager does not support user switching on this seat." 2>/dev/null || true
+  exit 1
+fi
+
+# Lock first so the current session is never left unlocked on its VT.
+omarchy-system-lock
+
+# Wait briefly for Quickshell's lock service to report locked before switching.
+for _ in $(seq 1 30); do
+  if [[ "$(omarchy-shell lock isLocked 2>/dev/null || true)" == "true" ]]; then
+    break
+  fi
+  sleep 0.1
+done
+
+result=$(omarchy-shell lock switchUser 2>/dev/null || true)
+if [[ "$result" == "ok" ]]; then
+  exit 0
+fi
+
+# Fallback directly to DisplayManager DBus if the lock plugin lacks switchUser.
+exec busctl --system call \
+  org.freedesktop.DisplayManager \
+  "$seat_path" \
+  org.freedesktop.DisplayManager.Seat \
+  SwitchToGreeter

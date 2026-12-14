@@ -1,0 +1,5 @@
+# Allow all local users to update Chromium/Chrome managed theme color without
+# triggering a pkexec admin prompt on every Omarchy theme change.
+# omarchy-theme-set-browser-policy strictly validates six lowercase hex digits
+# and only writes to hardcoded browser managed-policy directories.
+ALL ALL=(root) NOPASSWD: /usr/bin/omarchy-theme-set-browser-policy [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]

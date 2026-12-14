@@ -1,0 +1,11 @@
+[SddmGreeterTheme]
+Name=Omarchy
+Description=Minimal Omarchy-native Qt6 SDDM theme that follows your active Omarchy theme colors
+Author=Omarchy Local
+Version=1.0
+Type=sddm-theme
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=omarchy
+Theme-API=2.0
+QtVersion=6

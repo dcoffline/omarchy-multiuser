@@ -1,0 +1,5 @@
+{
+  "lock.switchUser": "Switch user (F2)",
+  "lock.switchingUser": "Switching…",
+  "lock.switchUserFailed": "Could not return to the login screen"
+}

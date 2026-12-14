@@ -1,0 +1,412 @@
+diff -ru '--exclude=i18n' '--exclude=UPSTREAM.patch' '--exclude=README.md' /usr/share/omarchy/shell/plugins/lock/LockView.qml /usr/local/share/omarchy-plugins/local.lock/LockView.qml
+--- a/LockView.qml	2026-12-09 17:13:59.000000000 -0600
++++ b/LockView.qml	2026-12-14 09:27:13.129398871 -0600
+@@ -22,6 +22,12 @@
+   property string passwordText: ""
+   property bool syncingPasswordText: false
+   property bool viewReady: false
++  property string userName: ""
++  property bool canSwitchUser: false
++  property bool switchingUser: false
++  property string switchErrorMessage: ""
++
++  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+ 
+   readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
+   readonly property int fieldWidth: 381
+@@ -51,6 +57,7 @@
+   signal passwordTextEdited(string password)
+   signal clearFailureRequested()
+   signal wakeRequested()
++  signal switchUserRequested()
+ 
+   function forcePasswordFocus() {
+     passwordInput.forceActiveFocus()
+@@ -152,8 +159,47 @@
+     MouseArea {
+       anchors.fill: parent
+       hoverEnabled: true
+-      onClicked: { root.wakeRequested(); root.forcePasswordFocus() }
+-      onPositionChanged: root.wakeRequested()
++      onClicked: { if (!root.switchingUser) { root.wakeRequested(); root.forcePasswordFocus() } }
++      onPositionChanged: { if (!root.switchingUser) root.wakeRequested() }
++    }
++
++    BorderSurface {
++      id: userBadge
++      objectName: "lockUserBadge"
++      visible: root.userName.length > 0
++      anchors.bottom: inputField.top
++      anchors.bottomMargin: 20
++      anchors.horizontalCenter: inputField.horizontalCenter
++      implicitWidth: userBadgeRow.implicitWidth + 32
++      implicitHeight: Math.max(38, userBadgeRow.implicitHeight + 16)
++      color: Commons.Color.lock.background
++      borderSpec: Border.surfaceSpec("lock", "border", Util.alpha(Commons.Color.lock.border, 0.35), 1, "border-alpha")
++      radius: Style.cornerRadius
++
++      Row {
++        id: userBadgeRow
++        anchors.centerIn: parent
++        spacing: 10
++
++        Text {
++          textFormat: Text.PlainText
++          text: "󰀄"
++          color: Commons.Color.lock.placeholder
++          font.family: Style.font.family
++          font.pixelSize: Style.font.heading
++          anchors.verticalCenter: parent.verticalCenter
++        }
++
++        Text {
++          textFormat: Text.PlainText
++          text: root.userName
++          color: Commons.Color.lock.text
++          font.family: Style.font.family
++          font.pixelSize: Style.font.heading
++          font.weight: Font.Medium
++          anchors.verticalCenter: parent.verticalCenter
++        }
++      }
+     }
+ 
+     BorderSurface {
+@@ -232,6 +278,13 @@
+             event.accepted = true
+             return
+           }
++          if (root.canSwitchUser && !root.switchingUser && (
++              event.key === Qt.Key_F2 ||
++              ((event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) === (Qt.ControlModifier | Qt.ShiftModifier) && event.key === Qt.Key_S))) {
++            root.switchUserRequested()
++            event.accepted = true
++            return
++          }
+           if (event.key === Qt.Key_Escape || (event.modifiers & Qt.ControlModifier && event.key === Qt.Key_U)) {
+             root.passwordTextEdited("")
+             event.accepted = true
+@@ -279,6 +332,7 @@
+     // is not intuitive that it signals a broken reader — so the words carry the
+     // explanation and the icon only reinforces it.
+     Text {
++      id: fingerprintUnavailableNotice
+       objectName: "fingerprintUnavailableNotice"
+       textFormat: Text.PlainText
+       anchors.top: inputField.bottom
+@@ -292,5 +346,76 @@
+       font.italic: true
+       horizontalAlignment: Text.AlignHCenter
+     }
++
++    BorderSurface {
++      id: switchUserButton
++      objectName: "switchUserButton"
++      visible: root.canSwitchUser
++      anchors.top: fingerprintUnavailableNotice.visible ? fingerprintUnavailableNotice.bottom : inputField.bottom
++      anchors.topMargin: fingerprintUnavailableNotice.visible ? 18 : 22
++      anchors.horizontalCenter: inputField.horizontalCenter
++      implicitWidth: switchUserRow.implicitWidth + 36
++      implicitHeight: Math.max(42, switchUserRow.implicitHeight + 18)
++      color: Commons.Color.lock.background
++      borderSpec: switchUserMouse.containsMouse && !root.switchingUser
++        ? Border.surfaceSpec("lock", "border-active", Commons.Color.lock.borderActive, 2, "border-alpha")
++        : Border.surfaceSpec("lock", "border", Util.alpha(Commons.Color.lock.border, 0.35), 1, "border-alpha")
++      radius: Style.cornerRadius
++      opacity: root.switchingUser ? 0.72 : 1.0
++      scale: switchUserMouse.pressed && !root.switchingUser ? 0.97 : 1.0
++
++      Behavior on opacity { NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic } }
++      Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
++
++      Row {
++        id: switchUserRow
++        anchors.centerIn: parent
++        spacing: 10
++
++        Text {
++          textFormat: Text.PlainText
++          text: "󰀙"
++          color: switchUserMouse.containsMouse ? Commons.Color.lock.text : Commons.Color.lock.placeholder
++          font.family: Style.font.family
++          font.pixelSize: Style.font.heading
++          anchors.verticalCenter: parent.verticalCenter
++        }
++
++        Text {
++          textFormat: Text.PlainText
++          text: root.switchingUser ? strings.t("lock.switchingUser") : strings.t("lock.switchUser")
++          color: switchUserMouse.containsMouse ? Commons.Color.lock.text : Commons.Color.lock.placeholder
++          font.family: Style.font.family
++          font.pixelSize: Style.font.heading
++          font.weight: Font.Medium
++          anchors.verticalCenter: parent.verticalCenter
++        }
++      }
++
++      MouseArea {
++        id: switchUserMouse
++        anchors.fill: parent
++        hoverEnabled: true
++        enabled: root.inputEnabled && !root.switchingUser
++        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
++        onPositionChanged: { if (!root.switchingUser) root.wakeRequested() }
++        onClicked: root.switchUserRequested()
++      }
++    }
++
++    Text {
++      objectName: "switchUserErrorNotice"
++      textFormat: Text.PlainText
++      anchors.top: switchUserButton.bottom
++      anchors.topMargin: 12
++      anchors.horizontalCenter: inputField.horizontalCenter
++      visible: root.switchErrorMessage.length > 0
++      text: root.switchErrorMessage
++      color: Commons.Color.lock.textError
++      font.family: Style.font.family
++      font.pixelSize: Style.font.subtitle
++      font.italic: true
++      horizontalAlignment: Text.AlignHCenter
++    }
+   }
+ }
+diff -ru '--exclude=i18n' '--exclude=UPSTREAM.patch' '--exclude=README.md' /usr/share/omarchy/shell/plugins/lock/manifest.json /usr/local/share/omarchy-plugins/local.lock/manifest.json
+--- a/manifest.json	2026-12-09 17:13:59.000000000 -0600
++++ b/manifest.json	2026-12-11 12:13:57.455356238 -0600
+@@ -1,14 +1,15 @@
+ {
+   "schemaVersion": 1,
+-  "id": "omarchy.lock",
+-  "name": "Lock Screen",
++  "id": "local.lock",
++  "name": "Lock Screen (Switch User)",
+   "version": "1.0.0",
+-  "author": "Omarchy",
+-  "description": "Quickshell session lock with separate password and fingerprint PAM flows.",
++  "author": "local",
++  "description": "Quickshell session lock with active username badge and SDDM user switching.",
+   "omarchy": {
+     "capabilities": [
+       "authentication"
+-    ]
++    ],
++    "clonedFrom": "omarchy.lock"
+   },
+   "kinds": [
+     "service"
+diff -ru '--exclude=i18n' '--exclude=UPSTREAM.patch' '--exclude=README.md' /usr/share/omarchy/shell/plugins/lock/Service.qml /usr/local/share/omarchy-plugins/local.lock/Service.qml
+--- a/Service.qml	2026-12-09 17:13:59.000000000 -0600
++++ b/Service.qml	2026-12-11 12:13:57.458356238 -0600
+@@ -18,6 +18,15 @@
+   readonly property string stateHome: home + "/.local/state"
+   readonly property string userName: Quickshell.env("USER") || Quickshell.env("LOGNAME")
+   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
++  readonly property string displayManagerSeatPath: Quickshell.env("XDG_SEAT_PATH") || "/org/freedesktop/DisplayManager/Seat0"
++  readonly property string sessionId: Quickshell.env("XDG_SESSION_ID")
++
++  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
++
++  property bool canSwitchUser: true
++  property bool switchingUser: false
++  property bool switchedAway: false
++  property string switchErrorMessage: ""
+ 
+   property bool lockRequested: false
+   property bool pendingSessionLock: false
+@@ -214,6 +223,9 @@
+     fingerprintProbeStreak = 0
+     fingerprintPaused = false
+     fingerprintSleptWhilePaused = false
++    switchingUser = false
++    switchedAway = false
++    switchErrorMessage = ""
+     fingerprintRecheckTimer.stop()
+     fingerprintRetryTimer.stop()
+     fingerprintReachTimer.stop()
+@@ -237,6 +249,7 @@
+     Qt.callLater(function() {
+       root.refreshBackground()
+       root.refreshFingerprintStatus()
++      root.refreshCanSwitchUser()
+     })
+ 
+     return true
+@@ -271,6 +284,9 @@
+   }
+ 
+   function runWake(delayMs) {
++    if (switchingUser) return
++    switchedAway = false
++    switchErrorMessage = ""
+     if (lockRequested && fingerprintPaused && fingerprintResumeTimer.running
+         && FingerprintModel.spannedSleep(Date.now() - fingerprintResumeTimer.lastTickMs, fingerprintResumeTimer.interval)) {
+       fingerprintResumeTimer.stop()
+@@ -283,6 +299,23 @@
+     nudgeFingerprint()
+   }
+ 
++  function refreshCanSwitchUser() {
++    if (!canSwitchProc.running) canSwitchProc.running = true
++  }
++
++  function switchToGreeter() {
++    if (!lockRequested || !canSwitchUser || switchingUser || switchUserProc.running) return
++
++    switchingUser = true
++    switchErrorMessage = ""
++    enteredPassword = ""
++    failureMessage = ""
++    idleBlankTimer.stop()
++    pauseFingerprint()
++    logEvent("switch-to-greeter")
++    switchUserProc.running = true
++  }
++
+   // An attempt already running is left to finish under its own timeouts, so
+   // a slow claim still completes; only the next one waits for a wake.
+   function pauseFingerprint() {
+@@ -371,6 +404,7 @@
+   }
+ 
+   function runBlank() {
++    if (switchedAway) return
+     pauseFingerprint()
+     if (!blankProcess.running) blankProcess.running = true
+   }
+@@ -548,10 +582,15 @@
+         inputEnabled: root.lockRequested
+         loadBackground: root.locked
+         passwordText: root.enteredPassword
++        userName: root.userName
++        canSwitchUser: root.canSwitchUser
++        switchingUser: root.switchingUser
++        switchErrorMessage: root.switchErrorMessage
+         onPasswordTextEdited: function(password) { root.enteredPassword = password }
+         onSubmitPassword: function(password) { root.submitPassword(password) }
+         onClearFailureRequested: root.failureMessage = ""
+         onWakeRequested: root.runWake()
++        onSwitchUserRequested: root.switchToGreeter()
+       }
+ 
+     }
+@@ -587,6 +626,10 @@
+       inputEnabled: false
+       loadBackground: root.previewVisible
+       passwordText: ""
++      userName: root.userName
++      canSwitchUser: root.canSwitchUser
++      switchingUser: false
++      switchErrorMessage: ""
+     }
+ 
+     MouseArea {
+@@ -851,6 +894,69 @@
+     command: ["bash", "-c", "omarchy-brightness-keyboard off; omarchy-brightness-display off"]
+   }
+ 
++  Process {
++    id: canSwitchProc
++    command: [
++      "busctl", "--system", "get-property",
++      "org.freedesktop.DisplayManager",
++      root.displayManagerSeatPath,
++      "org.freedesktop.DisplayManager.Seat",
++      "CanSwitch"
++    ]
++    stdout: StdioCollector { id: canSwitchStdout; waitForEnd: true }
++    onExited: function(exitCode) {
++      root.canSwitchUser = exitCode === 0 && String(canSwitchStdout.text || "").trim() === "b true"
++    }
++  }
++
++  Process {
++    id: switchUserProc
++    command: [
++      "busctl", "--system", "call",
++      "org.freedesktop.DisplayManager",
++      root.displayManagerSeatPath,
++      "org.freedesktop.DisplayManager.Seat",
++      "SwitchToGreeter"
++    ]
++    onExited: function(exitCode) {
++      root.switchingUser = false
++      if (exitCode === 0) {
++        root.switchedAway = true
++        root.switchErrorMessage = ""
++        root.logEvent("switched-to-greeter")
++      } else {
++        root.switchedAway = false
++        root.switchErrorMessage = strings.t("lock.switchUserFailed")
++        root.logEvent("switch-to-greeter-failed: exit=" + exitCode)
++        if (root.lockRequested) {
++          root.armBlankTimer()
++          root.resumeFingerprint()
++        }
++      }
++    }
++  }
++
++  // Listen for systemd-logind's authenticated Unlock signal while locked so
++  // returning via SDDM (ReuseSession=true) unlocks without a second password.
++  Process {
++    id: unlockMonitorProc
++    running: root.lockRequested && root.sessionId.length > 0
++    command: [
++      "bash", "-c",
++      "path=$(busctl --system --json=short call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager GetSession s \"$1\" 2>/dev/null | jq -r '.data[0] // empty'); [[ -n $path ]] || exit 0; exec stdbuf -oL gdbus monitor --system --dest org.freedesktop.login1 --object-path \"$path\"",
++      "_",
++      root.sessionId
++    ]
++    stdout: SplitParser {
++      onRead: function(line) {
++        if (String(line || "").indexOf("org.freedesktop.login1.Session.Unlock") !== -1 && root.currentlyLocked()) {
++          root.logEvent("logind-unlock")
++          root.finishUnlock()
++        }
++      }
++    }
++  }
++
+   Timer {
+     id: idleBlankTimer
+     readonly property int idleMs: 5000
+@@ -872,7 +978,7 @@
+       // Only a password check in flight should hold the display up. The
+       // fingerprint PAM stays armed for the whole lock, so gating on
+       // `authenticating` here would keep the panel lit until unlock.
+-      if (root.lockRequested && !root.authenticatingPassword) root.runBlank()
++      if (root.lockRequested && !root.authenticatingPassword && !root.switchedAway) root.runBlank()
+     }
+   }
+ 
+@@ -886,7 +992,7 @@
+     timeout: idleBlankTimer.idleMs / 1000
+     respectInhibitors: false
+     onIsIdleChanged: {
+-      if (isIdle && root.lockRequested && !root.authenticatingPassword && !idleBlankTimer.running) root.runBlank()
++      if (isIdle && root.lockRequested && !root.authenticatingPassword && !root.switchedAway && !idleBlankTimer.running) root.runBlank()
+     }
+   }
+ 
+@@ -970,6 +1076,7 @@
+     knownScreenCount = realScreenCount()
+     refreshBackground()
+     refreshFingerprintStatus()
++    refreshCanSwitchUser()
+     checkStrandedLock()
+   }
+ 
+@@ -1022,5 +1129,12 @@
+       root.previewVisible = false
+       return "ok"
+     }
++
++    function switchUser(): string {
++      if (!root.currentlyLocked()) return "unlocked"
++      if (!root.canSwitchUser) return "unavailable"
++      root.switchToGreeter()
++      return "ok"
++    }
+   }
+ }

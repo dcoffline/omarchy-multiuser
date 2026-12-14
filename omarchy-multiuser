@@ -1,0 +1,655 @@
+#!/usr/bin/env bash
+# omarchy-multiuser — Repeatable "factory stamp" multi-user setup for Omarchy.
+#
+# Configures SDDM (Wayland/Sway) with an Omarchy-native theme, a shared
+# switch-user lock plugin built dynamically from the host's omarchy.lock,
+# GNOME Keyring PAM unlock, browser-policy sudoers for non-wheel users,
+# systemd DRM/splash drop-ins, /etc/skel, and user migration sync.
+#
+# Never modifies packaged files in /usr/share/omarchy/.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+FILES_DIR="$SCRIPT_DIR/files"
+OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+MIGRATIONS_DIR="$OMARCHY_PATH/migrations"
+BUILTIN_LOCK_DIR="$OMARCHY_PATH/shell/plugins/lock"
+LOCAL_LOCK_DIR="/usr/local/share/omarchy-plugins/local.lock"
+
+usage() {
+  cat <<'EOF'
+Usage: sudo ./omarchy-multiuser <command> [options]
+
+Commands:
+  install [options]              Stamp full multi-user setup on this Omarchy host
+      --admin <user>             Admin user to configure (default: $SUDO_USER)
+      --passwordless-luks        Run `omarchy-setup-security-passwordless-login always`
+                                 (useful for homebound desktops; omit on laptops)
+      --no-pkg                   Skip installing missing packages via pacman
+
+  add-user <username> [--admin]  Create a user (or configure an existing one) with
+                                 local.lock, Switch User menu, and seeded migrations
+
+  sync-users [options] [user...] Sync per-user migrations & non-admin UI state
+      --status                   Read-only report of non-wheel user state
+      --seed                     Seed baseline migration markers & hide update badge
+      --mark-done                Run user-safe migrations & mark root ones done
+
+  update-lock                    Rebuild local.lock from current omarchy.lock + patch
+  status                         Show read-only status of the multi-user setup
+  uninstall                      Revert system back to stock single-user greetd
+  help                           Show this help
+EOF
+}
+
+require_root() {
+  if (( EUID != 0 )); then
+    echo "Error: run this command with sudo." >&2
+    exit 1
+  fi
+}
+
+require_omarchy() {
+  if [[ ! -d "$BUILTIN_LOCK_DIR" || ! -d "$MIGRATIONS_DIR" ]]; then
+    echo "Error: Omarchy does not appear to be installed under $OMARCHY_PATH." >&2
+    exit 1
+  fi
+}
+
+detect_admin_user() {
+  local admin="${1:-${SUDO_USER:-}}"
+  if [[ -z "$admin" || "$admin" == "root" ]]; then
+    admin="$(awk -F: '$3 == 1000 { print $1; exit }' /etc/passwd || true)"
+  fi
+  echo "$admin"
+}
+
+validate_sway_conf() {
+  local conf="$1"
+  local tmp_xdg
+  tmp_xdg="$(mktemp -d)"
+  trap 'rm -rf "$tmp_xdg"' RETURN
+  env -u DISPLAY -u WAYLAND_DISPLAY WLR_BACKENDS=headless XDG_RUNTIME_DIR="$tmp_xdg" \
+    sway --validate -c "$conf"
+}
+
+build_local_lock() {
+  require_omarchy
+  echo "==> Building $LOCAL_LOCK_DIR from $BUILTIN_LOCK_DIR + UPSTREAM.patch"
+  local staging
+  staging="$(mktemp -d)"
+  trap 'rm -rf "$staging"' RETURN
+
+  cp -a "$BUILTIN_LOCK_DIR" "$staging/local.lock"
+  if ! patch -d "$staging/local.lock" -p1 --batch --forward < "$FILES_DIR/lock-plugin/UPSTREAM.patch"; then
+    echo "Error: UPSTREAM.patch did not apply cleanly against this Omarchy version." >&2
+    echo "Inspect $BUILTIN_LOCK_DIR vs $FILES_DIR/lock-plugin/UPSTREAM.patch." >&2
+    return 1
+  fi
+
+  install -d -m 0755 "$staging/local.lock/i18n"
+  install -m 0644 "$FILES_DIR/lock-plugin/i18n/en.json" "$staging/local.lock/i18n/en.json"
+  install -m 0644 "$FILES_DIR/lock-plugin/UPSTREAM.patch" "$staging/local.lock/UPSTREAM.patch"
+
+  install -d -m 0755 -o root -g root "$(dirname "$LOCAL_LOCK_DIR")"
+  rm -rf "$LOCAL_LOCK_DIR"
+  mv "$staging/local.lock" "$LOCAL_LOCK_DIR"
+  chown -R root:root "$LOCAL_LOCK_DIR"
+  chmod 0755 "$LOCAL_LOCK_DIR" "$LOCAL_LOCK_DIR/i18n"
+  chmod 0755 "$LOCAL_LOCK_DIR/poster.sh"
+  echo "  ✓ Built $LOCAL_LOCK_DIR"
+}
+
+inject_switch_user_menu() {
+  local menu_jsonc="$1"
+  local owner="$2"
+
+  if [[ ! -f "$menu_jsonc" ]]; then
+    install -d -m 0755 "$(dirname "$menu_jsonc")"
+    chown "$owner" "$(dirname "$menu_jsonc")"
+    cp "$OMARCHY_PATH/config/omarchy/extensions/omarchy-menu.jsonc" "$menu_jsonc"
+  fi
+
+  if grep -q '"system.switch-user"' "$menu_jsonc"; then
+    return 0
+  fi
+
+  python3 - "$menu_jsonc" <<'PYEOF'
+import sys
+path = sys.argv[1]
+text = open(path, 'r', encoding='utf-8').read()
+idx = text.rfind('}')
+if idx == -1:
+    raise SystemExit(f"No closing brace found in {path}")
+before = text[:idx]
+code_lines = [
+    ln.strip() for ln in before.splitlines()
+    if ln.strip() and not ln.strip().startswith('//') and ln.strip() != '{'
+]
+needs_comma = bool(code_lines) and not code_lines[-1].endswith(',')
+entry = '''  "system.switch-user": {
+    "icon": "󰀙",
+    "label": "Switch User",
+    "aliases": ["switch-user", "users"],
+    "when": "/usr/local/bin/omarchy-system-switch-user --available",
+    "action": "/usr/local/bin/omarchy-system-switch-user"
+  }
+'''
+if needs_comma:
+    lines = before.splitlines(keepends=True)
+    for i in range(len(lines) - 1, -1, -1):
+        s = lines[i].strip()
+        if s and not s.startswith('//') and s != '{':
+            lines[i] = lines[i].rstrip('\r\n') + ',\n'
+            break
+    before = ''.join(lines)
+with open(path, 'w', encoding='utf-8') as f:
+    f.write(before + entry + text[idx:])
+PYEOF
+  chown "$owner" "$menu_jsonc"
+  chmod 0644 "$menu_jsonc"
+}
+
+configure_omarchy_home() {
+  local target_home="$1"
+  local owner="$2"
+  local shell_mode="$3"
+  local hide_update="${4:-false}"
+
+  local cfg_dir="$target_home/.config/omarchy"
+  local plugins_dir="$cfg_dir/plugins"
+  local ext_dir="$cfg_dir/extensions"
+  local shell_json="$cfg_dir/shell.json"
+  local menu_jsonc="$ext_dir/omarchy-menu.jsonc"
+
+  install -d -m 0755 "$cfg_dir" "$plugins_dir" "$ext_dir"
+  chown "$owner" "$cfg_dir" "$plugins_dir" "$ext_dir"
+
+  ln -sfn "$LOCAL_LOCK_DIR" "$plugins_dir/local.lock"
+  chown -h "$owner" "$plugins_dir/local.lock"
+
+  if [[ ! -f "$shell_json" ]]; then
+    cp "$OMARCHY_PATH/config/omarchy/shell.json" "$shell_json"
+  fi
+
+  local tmp_json
+  tmp_json="$(mktemp)"
+  if [[ "$hide_update" == "true" ]]; then
+    jq '
+      .disabledPlugins = (((.disabledPlugins // []) + ["omarchy.lock", "omarchy.system-update"]) | unique) |
+      .plugins = (
+        (.plugins // []) as $p |
+        if any($p[]; .id == "local.lock") then $p else $p + [{"id": "local.lock"}] end
+      )
+    ' "$shell_json" > "$tmp_json"
+  else
+    jq '
+      .disabledPlugins = (((.disabledPlugins // []) + ["omarchy.lock"]) | unique) |
+      .plugins = (
+        (.plugins // []) as $p |
+        if any($p[]; .id == "local.lock") then $p else $p + [{"id": "local.lock"}] end
+      )
+    ' "$shell_json" > "$tmp_json"
+  fi
+  mv "$tmp_json" "$shell_json"
+  chown "$owner" "$shell_json"
+  chmod "$shell_mode" "$shell_json"
+
+  inject_switch_user_menu "$menu_jsonc" "$owner"
+}
+
+ensure_first_update_done() {
+  local target_home="$1"
+  local owner="$2"
+  local done_dir="$target_home/.local/state/omarchy/done"
+  local marker="$done_dir/first-update"
+
+  [[ -f "$marker" ]] && return 0
+  install -d -m 0755 "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy" "$done_dir"
+  chown "$owner" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy" "$done_dir"
+  touch "$marker"
+  chown "$owner" "$marker"
+}
+
+seed_user_migrations() {
+  local target_home="$1"
+  local owner="$2"
+  local admin_user="$3"
+  local admin_home=""
+  [[ -n "$admin_user" ]] && admin_home="$(getent passwd "$admin_user" | cut -d: -f6 || true)"
+  local admin_mig_dir="${admin_home:+$admin_home/.local/state/omarchy/migrations}"
+  local mig_dir="$target_home/.local/state/omarchy/migrations"
+
+  install -d -m 0755 "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy" "$mig_dir"
+  chown "$owner" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy" "$mig_dir"
+
+  local seeded=0 f name
+  for f in "$MIGRATIONS_DIR"/*.sh; do
+    [[ -f "$f" ]] || continue
+    name="${f##*/}"
+    [[ -f "$mig_dir/$name" ]] && continue
+    if [[ -z "$admin_mig_dir" || ! -d "$admin_mig_dir" || -f "$admin_mig_dir/$name" ]]; then
+      touch "$mig_dir/$name"
+      chown "$owner" "$mig_dir/$name"
+      seeded=$((seeded + 1))
+    fi
+  done
+  echo "$seeded"
+}
+
+migration_needs_root() {
+  local file="$1"
+  grep -qE '(^|[^[:alnum:]_])(sudo|pacman|omarchy-pkg-add|omarchy-pkg-drop|omarchy-system-login|systemctl[[:space:]]+(enable|disable|restart|start|stop|reload|mask|daemon-reload))([^[:alnum:]_]|$)' "$file"
+}
+
+cmd_install() {
+  require_root
+  require_omarchy
+
+  local admin_user=""
+  local passwordless_luks=false
+  local install_pkgs=true
+
+  while (( $# )); do
+    case "$1" in
+      --admin)             admin_user="${2:?--admin requires a username}"; shift 2 ;;
+      --passwordless-luks) passwordless_luks=true; shift ;;
+      --no-pkg)            install_pkgs=false; shift ;;
+      -h|--help)           usage; exit 0 ;;
+      *)                   echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+
+  admin_user="$(detect_admin_user "$admin_user")"
+  local ts backup_dir
+  ts="$(date +%Y%m%d-%H%M%S)"
+  backup_dir="/var/backups/omarchy-multiuser-$ts"
+  install -d -m 0700 -o root -g root "$backup_dir"
+
+  if [[ "$install_pkgs" == "true" ]]; then
+    local missing=() pkg
+    for pkg in sddm qt6-wayland layer-shell-qt sway jq patch; do
+      pacman -Qq "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+    done
+    if (( ${#missing[@]} > 0 )); then
+      echo "==> Installing required packages: ${missing[*]}"
+      pacman -S --needed --noconfirm "${missing[@]}"
+    fi
+  fi
+
+  echo "==> Validating Sway greeter config and sudoers rule"
+  validate_sway_conf "$FILES_DIR/etc/sddm/sway.conf"
+  visudo -cf "$FILES_DIR/etc/sudoers.d/omarchy-multiuser-browser-policy"
+
+  echo "==> Backing up existing configs to $backup_dir"
+  [[ -f /etc/sddm.conf.d/99-omarchy-login.conf ]] && cp -a /etc/sddm.conf.d/99-omarchy-login.conf "$backup_dir/99-omarchy-login.conf"
+  [[ -f /etc/pam.d/sddm ]] && cp -a /etc/pam.d/sddm "$backup_dir/pam.d-sddm"
+
+  echo "==> Installing SDDM (Wayland/Sway), PAM, sudoers, systemd drop-ins, and theme"
+  install -d -m 0755 -o root -g root /etc/sddm /etc/sddm.conf.d /etc/systemd/system/sddm.service.d \
+    /usr/local/bin /usr/local/share/wayland-sessions /usr/share/sddm/themes/omarchy
+
+  install -m 0644 -o root -g root "$FILES_DIR/etc/sddm/sway.conf" /etc/sddm/sway.conf
+  install -m 0644 -o root -g root "$FILES_DIR/etc/sddm.conf.d/99-omarchy-login.conf" /etc/sddm.conf.d/99-omarchy-login.conf
+  install -m 0644 -o root -g root "$FILES_DIR/etc/pam.d/sddm" /etc/pam.d/sddm
+  install -m 0440 -o root -g root "$FILES_DIR/etc/sudoers.d/omarchy-multiuser-browser-policy" /etc/sudoers.d/omarchy-multiuser-browser-policy
+  visudo -cf /etc/sudoers.d/omarchy-multiuser-browser-policy
+
+  install -m 0644 -o root -g root "$FILES_DIR/etc/systemd/system/sddm.service.d/10-omarchy-wait-drm.conf" \
+    /etc/systemd/system/sddm.service.d/10-omarchy-wait-drm.conf
+  install -m 0644 -o root -g root "$FILES_DIR/etc/systemd/system/sddm.service.d/20-omarchy-shutdown-splash.conf" \
+    /etc/systemd/system/sddm.service.d/20-omarchy-shutdown-splash.conf
+
+  install -m 0755 -o root -g root "$FILES_DIR/usr/local/bin/omarchy-system-switch-user" /usr/local/bin/omarchy-system-switch-user
+  install -m 0644 -o root -g root "$FILES_DIR/usr/local/share/wayland-sessions/omarchy.desktop" /usr/local/share/wayland-sessions/omarchy.desktop
+
+  install -m 0644 -o root -g root \
+    "$FILES_DIR/usr/share/sddm/themes/omarchy/Logo.qml" \
+    "$FILES_DIR/usr/share/sddm/themes/omarchy/Main.qml" \
+    "$FILES_DIR/usr/share/sddm/themes/omarchy/metadata.desktop" \
+    "$FILES_DIR/usr/share/sddm/themes/omarchy/theme.conf" \
+    /usr/share/sddm/themes/omarchy/
+
+  build_local_lock
+
+  echo "==> Configuring /etc/skel (defaults for future users)"
+  configure_omarchy_home /etc/skel root:root 0644 true
+
+  if [[ -n "$admin_user" ]] && id "$admin_user" >/dev/null 2>&1; then
+    local admin_home admin_group
+    admin_home="$(getent passwd "$admin_user" | cut -d: -f6)"
+    admin_group="$(id -gn "$admin_user")"
+    echo "==> Configuring admin user: $admin_user ($admin_home)"
+    configure_omarchy_home "$admin_home" "${admin_user}:${admin_group}" 0600 false
+  fi
+
+  echo "==> Switching display manager: greetd -> sddm"
+  systemctl disable greetd.service >/dev/null 2>&1 || true
+  systemctl enable --force sddm.service
+  systemctl daemon-reload
+
+  if [[ "$passwordless_luks" == "true" ]]; then
+    if command -v omarchy-setup-security-passwordless-login >/dev/null 2>&1; then
+      echo "==> Enabling passwordless LUKS boot (always)"
+      omarchy-setup-security-passwordless-login always
+    else
+      echo "⚠️  omarchy-setup-security-passwordless-login not found; skipping." >&2
+    fi
+  fi
+
+  cat <<EOF
+
+✅ Omarchy multi-user setup installed!
+   Backups saved in: $backup_dir
+
+Next steps:
+  1. Add family/standard users:
+       sudo ./omarchy-multiuser add-user <username>
+  2. Reboot to switch from greetd to SDDM (Wayland/Sway).
+EOF
+}
+
+cmd_add_user() {
+  require_root
+  require_omarchy
+
+  local username=""
+  local make_admin=false
+
+  while (( $# )); do
+    case "$1" in
+      --admin)   make_admin=true; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*)        echo "Unknown option: $1" >&2; exit 2 ;;
+      *)
+        if [[ -z "$username" ]]; then
+          username="$1"
+        else
+          echo "Unexpected argument: $1" >&2; exit 2
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$username" || ! "$username" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "Error: provide a valid lowercase username (e.g., sudo ./omarchy-multiuser add-user brooks)." >&2
+    exit 2
+  fi
+
+  if [[ ! -d "$LOCAL_LOCK_DIR" ]]; then
+    echo "Error: $LOCAL_LOCK_DIR not found. Run 'sudo ./omarchy-multiuser install' first." >&2
+    exit 1
+  fi
+
+  if ! id "$username" >/dev/null 2>&1; then
+    echo "==> Creating user '$username'"
+    if [[ "$make_admin" == "true" ]]; then
+      useradd -m -s /bin/bash -G wheel "$username"
+    else
+      useradd -m -s /bin/bash "$username"
+    fi
+    chmod 0700 "/home/$username"
+    echo "==> Set login password for '$username':"
+    passwd "$username"
+  else
+    echo "==> User '$username' already exists; configuring Omarchy multi-user settings"
+    if [[ "$make_admin" == "true" ]]; then
+      usermod -aG wheel "$username"
+    fi
+  fi
+
+  local uhome ugroup owner admin_user hide_update
+  uhome="$(getent passwd "$username" | cut -d: -f6)"
+  ugroup="$(id -gn "$username")"
+  owner="${username}:${ugroup}"
+  admin_user="$(detect_admin_user "")"
+  if [[ "$make_admin" == "true" || " $(id -Gn "$username") " == *" wheel "* ]]; then
+    hide_update="false"
+  else
+    hide_update="true"
+  fi
+
+  configure_omarchy_home "$uhome" "$owner" 0600 "$hide_update"
+  ensure_first_update_done "$uhome" "$owner"
+  local seeded
+  seeded="$(seed_user_migrations "$uhome" "$owner" "$admin_user")"
+
+  echo "✅ User '$username' ready (local.lock enabled, Switch User menu added, update icon hidden=$hide_update, seeded $seeded migration markers)."
+}
+
+cmd_sync_users() {
+  require_root
+  require_omarchy
+
+  local mode="sync"
+  local target_users=()
+
+  while (( $# )); do
+    case "$1" in
+      --status)    mode="status"; shift ;;
+      --seed)      mode="seed"; shift ;;
+      --mark-done) mode="mark-done"; shift ;;
+      -h|--help)   usage; exit 0 ;;
+      -*)          echo "Unknown option: $1" >&2; exit 2 ;;
+      *)           target_users+=("$1"); shift ;;
+    esac
+  done
+
+  local admin_user
+  admin_user="$(detect_admin_user "")"
+
+  if (( ${#target_users[@]} == 0 )); then
+    while IFS=: read -r uname _ uid _ _ uhome ushell; do
+      (( uid >= 1000 && uid <= 60000 )) || continue
+      [[ -d "$uhome" ]] || continue
+      [[ "$ushell" != */nologin && "$ushell" != */false ]] || continue
+      [[ " $(id -Gn "$uname" 2>/dev/null) " == *" wheel "* ]] && continue
+      target_users+=("$uname")
+    done < /etc/passwd
+  fi
+
+  if (( ${#target_users[@]} == 0 )); then
+    echo "No non-wheel human users found."
+    return 0
+  fi
+
+  if [[ "$mode" == "seed" ]]; then
+    echo "=== Skeleton: /etc/skel ==="
+    configure_omarchy_home /etc/skel root:root 0644 true
+  fi
+
+  local uname uhome ugroup owner mig_dir shell_json f name
+  for uname in "${target_users[@]}"; do
+    uhome="$(getent passwd "$uname" | cut -d: -f6)"
+    ugroup="$(id -gn "$uname")"
+    owner="${uname}:${ugroup}"
+    mig_dir="$uhome/.local/state/omarchy/migrations"
+    shell_json="$uhome/.config/omarchy/shell.json"
+
+    echo "=== User: $uname ($uhome) ==="
+    local pending=()
+    for f in "$MIGRATIONS_DIR"/*.sh; do
+      [[ -f "$f" ]] || continue
+      name="${f##*/}"
+      [[ -f "$mig_dir/$name" ]] || pending+=("$name")
+    done
+
+    if [[ "$mode" == "status" ]]; then
+      local icon_hidden first_done lock_ok
+      icon_hidden=$(jq -r 'any(.disabledPlugins[]?; . == "omarchy.system-update")' "$shell_json" 2>/dev/null || echo "false")
+      lock_ok=$(jq -r 'any(.plugins[]?; .id == "local.lock")' "$shell_json" 2>/dev/null || echo "false")
+      first_done=$([[ -f "$uhome/.local/state/omarchy/done/first-update" ]] && echo "yes" || echo "no")
+      echo "  local.lock enabled: $lock_ok"
+      echo "  update icon hidden: $icon_hidden"
+      echo "  first-update done:  $first_done"
+      echo "  pending migrations: ${#pending[@]}"
+      if (( ${#pending[@]} > 0 && ${#pending[@]} <= 15 )); then
+        printf '    - %s\n' "${pending[@]}"
+      fi
+      continue
+    fi
+
+    configure_omarchy_home "$uhome" "$owner" 0600 true
+    ensure_first_update_done "$uhome" "$owner"
+
+    if (( ${#pending[@]} == 0 )); then
+      echo "  migrations: up to date"
+      continue
+    fi
+
+    if [[ "$mode" == "seed" ]]; then
+      local seeded
+      seeded="$(seed_user_migrations "$uhome" "$owner" "$admin_user")"
+      echo "  migrations: seeded $seeded baseline markers (matching ${admin_user:-system})"
+      continue
+    fi
+
+    install -d -m 0755 "$uhome/.local" "$uhome/.local/state" "$uhome/.local/state/omarchy" "$mig_dir"
+    chown "$owner" "$uhome/.local" "$uhome/.local/state" "$uhome/.local/state/omarchy" "$mig_dir"
+
+    local ran=0 marked=0 skipped=0 file
+    for name in "${pending[@]}"; do
+      file="$MIGRATIONS_DIR/$name"
+      if migration_needs_root "$file"; then
+        if [[ "$mode" == "mark-done" ]]; then
+          touch "$mig_dir/$name"
+          chown "$owner" "$mig_dir/$name"
+          marked=$((marked + 1))
+          echo "  marked system migration done: $name"
+        else
+          skipped=$((skipped + 1))
+          echo "  ⚠️  skipped (uses root/sudo): $name  (re-run with --mark-done after omarchy update)"
+        fi
+        continue
+      fi
+      echo "  running user migration: $name"
+      if sudo -u "$uname" -H env OMARCHY_PATH="$OMARCHY_PATH" bash -euo pipefail "$file"; then
+        touch "$mig_dir/$name"
+        chown "$owner" "$mig_dir/$name"
+        ran=$((ran + 1))
+      else
+        echo "  ❌ migration failed for $uname: $name (leaving pending)" >&2
+        skipped=$((skipped + 1))
+      fi
+    done
+    echo "  summary: ran=$ran marked=$marked skipped=$skipped"
+  done
+  echo "✅ sync-users ($mode) complete."
+}
+
+cmd_status() {
+  local sddm_state greetd_state
+  sddm_state="$(systemctl is-enabled sddm.service 2>/dev/null || true)"
+  greetd_state="$(systemctl is-enabled greetd.service 2>/dev/null || true)"
+
+  echo "=== Display Manager ==="
+  echo "  display-manager.service -> $(readlink /etc/systemd/system/display-manager.service 2>/dev/null || echo 'not set')"
+  echo "  sddm.service:   ${sddm_state:-not-found}"
+  echo "  greetd.service: ${greetd_state:-not-found}"
+
+  echo "=== Installed Multi-User Files ==="
+  local path
+  for path in \
+    /etc/sddm/sway.conf \
+    /etc/sddm.conf.d/99-omarchy-login.conf \
+    /etc/systemd/system/sddm.service.d/10-omarchy-wait-drm.conf \
+    /etc/systemd/system/sddm.service.d/20-omarchy-shutdown-splash.conf \
+    /etc/sudoers.d/omarchy-multiuser-browser-policy \
+    /usr/share/sddm/themes/omarchy/Main.qml \
+    /usr/local/bin/omarchy-system-switch-user \
+    /usr/local/share/omarchy-plugins/local.lock/Service.qml; do
+    if (( EUID != 0 )) && [[ "$path" == /etc/sudoers.d/* ]]; then
+      echo "  ? $path (run with sudo to check)"
+    elif [[ -e "$path" ]]; then
+      echo "  ✓ $path"
+    else
+      echo "  ✗ $path (missing)"
+    fi
+  done
+
+  if (( EUID == 0 )); then
+    echo ""
+    cmd_sync_users --status
+  else
+    echo ""
+    echo "(Run with sudo for per-user home directory status.)"
+  fi
+}
+
+cmd_uninstall() {
+  require_root
+  echo "==> Reverting Omarchy multi-user setup back to stock single-user greetd"
+
+  rm -f \
+    /etc/sddm/sway.conf \
+    /etc/sddm.conf.d/99-omarchy-login.conf \
+    /etc/sudoers.d/omarchy-multiuser-browser-policy \
+    /etc/systemd/system/sddm.service.d/10-omarchy-wait-drm.conf \
+    /etc/systemd/system/sddm.service.d/20-omarchy-shutdown-splash.conf \
+    /usr/local/bin/omarchy-system-switch-user
+  rmdir /etc/sddm /etc/systemd/system/sddm.service.d 2>/dev/null || true
+  rm -rf /usr/share/sddm/themes/omarchy "$LOCAL_LOCK_DIR"
+
+  # Restore latest pam.d/sddm backup if we saved one.
+  local latest_pam
+  latest_pam="$(ls -1t /var/backups/omarchy-multiuser-*/pam.d-sddm 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$latest_pam" ]]; then
+    install -m 0644 -o root -g root "$latest_pam" /etc/pam.d/sddm
+    echo "  ✓ Restored /etc/pam.d/sddm from $latest_pam"
+  fi
+
+  # Re-enable omarchy.lock and remove local.lock from /etc/skel and all human users.
+  local homes=(/etc/skel)
+  while IFS=: read -r uname _ uid _ _ uhome _; do
+    (( uid >= 1000 && uid <= 60000 )) || continue
+    [[ -d "$uhome" ]] && homes+=("$uhome")
+  done < /etc/passwd
+
+  local h owner shell_json tmp_json
+  for h in "${homes[@]}"; do
+    rm -f "$h/.config/omarchy/plugins/local.lock"
+    shell_json="$h/.config/omarchy/shell.json"
+    if [[ -f "$shell_json" ]]; then
+      owner="$(stat -c '%u:%g' "$shell_json")"
+      tmp_json="$(mktemp)"
+      jq '
+        .disabledPlugins = ((.disabledPlugins // []) - ["omarchy.lock", "omarchy.system-update"]) |
+        .plugins = ((.plugins // []) | map(select(.id != "local.lock")))
+      ' "$shell_json" > "$tmp_json"
+      mv "$tmp_json" "$shell_json"
+      chown "$owner" "$shell_json"
+    fi
+  done
+
+  systemctl disable sddm.service >/dev/null 2>&1 || true
+  if systemctl list-unit-files greetd.service >/dev/null 2>&1; then
+    systemctl enable --force greetd.service
+  fi
+  systemctl daemon-reload
+
+  echo "✅ Reverted to stock greetd + omarchy.lock. Reboot to take effect."
+  echo "   (Existing user accounts were NOT deleted.)"
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  case "$cmd" in
+    install)     cmd_install "$@" ;;
+    add-user)    cmd_add_user "$@" ;;
+    sync-users)  cmd_sync_users "$@" ;;
+    update-lock) require_root; build_local_lock ;;
+    status)      cmd_status "$@" ;;
+    uninstall)   cmd_uninstall "$@" ;;
+    -h|--help|help) usage ;;
+    *)
+      echo "Unknown command: $cmd" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
